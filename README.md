@@ -10,16 +10,29 @@ All files are in `output/`:
 | File | Description |
 |---|---|
 | `provinces_2021.geojson` | Simplified province/territory boundaries (13 features) |
-| `fsa_clipped_2021.geojson` | FSA boundaries **clipped to province land mass** (1,632 features) |
+| `fsa_clipped_2021.geojson` | FSA boundaries **clipped to cleaned province land mass** (1,642 features) |
 | `demographics_fsa_2021.csv` | Wide-format FSA demographics (~96 columns, 1,646 FSAs) |
 | `demographics_province_2021.csv` | Wide-format province demographics (~97 columns, 13 rows) |
 
-### FSA Clipping
+### Geometry Cleanup
 
-The FSA shapefile has been clipped against the union of all province/territory
-boundaries. This means FSAs like X0A/X0B/X0C (northern territories) no longer
-extend into the arctic ocean — they conform to the province outline. Switching
-between Province and FSA map layers in Tableau will look seamless.
+Before simplification, the raw StatCan province shapefile contains ~175,000
+sub-polygons (mostly tiny uninhabited islands). The pipeline applies three
+cleaning steps to the **province** layer, which then propagates to FSAs via
+the clip mask:
+
+1. **Island removal** — sub-polygons smaller than 10 km² are dropped
+   (175,779 → 867). Uses EPSG:3347 (Statistics Canada Lambert) for accurate
+   area calculation.
+2. **Hole filling** — interior holes (tiny lakes/inlets) smaller than 1 km²
+   are filled in (~71 holes removed).
+3. **Simplification** — Douglas-Peucker with tighter tolerances than the
+   original (see below), which is now possible because the vertex budget
+   isn't wasted on thousands of specks.
+
+The FSA shapefile is then clipped against the union of all cleaned province
+boundaries. This means FSAs conform to the cleaned province outline, and
+switching between Province and FSA map layers in Tableau looks seamless.
 
 ## Connecting in Tableau
 
@@ -120,13 +133,15 @@ python scripts/build_canada_maps.py
 ```
 
 Downloads are cached in `raw/` and skipped if already present.
-GeoJSON outputs are also cached and skipped if already present.
 To force a full rebuild, delete the `output/` directory.
 
-## Simplification
+## Simplification & File Sizes
 
-- Province boundaries: tolerance = 0.05° (~5.5 km)
-- FSA boundaries: tolerance = 0.01° (~1.1 km)
+| Layer | Tolerance | Min Island | File Size |
+|---|---|---|---|
+| Province | 0.01° (~1.1 km) | 10 km² | ~2.9 MB |
+| FSA | 0.005° (~550 m) | inherited from province clip | ~12.5 MB |
 
 These values are tuned for national-scale Tableau dashboards.
-No one will zoom in enough to notice the simplification.
+Coastlines are smooth, tiny island specks are removed, and files are
+small enough for responsive Tableau performance.

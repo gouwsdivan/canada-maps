@@ -70,10 +70,23 @@ SOURCES = {
 }
 
 # Simplification tolerances (degrees; 1° ≈ 111 km at equator)
-TOLERANCE_PROVINCE = 0.05   # ~5.5 km – good for national-scale province outlines
-TOLERANCE_FSA = 0.01        # ~1.1 km – keeps FSA shapes recognisable
+# Tighter than before because we remove tiny islands first, so the vertex
+# budget goes to smoothing coastlines rather than drawing specks.
+TOLERANCE_PROVINCE = 0.01   # ~1.1 km – smooth coastlines at national scale
+TOLERANCE_FSA = 0.005       # ~550 m – keeps FSA shapes crisp
 
-# Minimum area to retain after clipping (drops slivers, sq-degrees)
+# Minimum island area to retain (square kilometres).
+# Islands smaller than this are removed *before* simplification so they
+# don't appear as distracting specks on the map. 10 km² removes the vast
+# majority of sub-polygons (175k → ~870) without losing any populated area.
+# Calculated using EPSG:3347 (Statistics Canada Lambert) for accuracy.
+MIN_ISLAND_AREA_KM2 = 10
+
+# Minimum hole area to retain inside polygons (square kilometres).
+# Small internal holes (lakes, inlets) below this size are filled in.
+MIN_HOLE_AREA_KM2 = 1
+
+# Minimum area to retain after FSA clipping (drops slivers, sq-degrees)
 MIN_AREA = 1e-6
 
 # ---------------------------------------------------------------------------
@@ -292,6 +305,94 @@ def phase1_download():
 # Phase 2 – Process shapefiles
 # ---------------------------------------------------------------------------
 
+def _remove_small_islands(gdf, min_area_km2, id_col=None):
+    """Remove sub-polygons (islands) smaller than *min_area_km2*.
+
+    Works by: reproject → explode → filter by area → dissolve back.
+    Uses EPSG:3347 (Statistics Canada Lambert) for accurate area in m².
+    """
+    from shapely.geometry import Polygon, MultiPolygon
+
+    original_crs = gdf.crs
+    gdf_proj = gdf.to_crs(epsg=3347)
+
+    # Give the index a name so dissolve can group back to original rows
+    if gdf_proj.index.name is None:
+        gdf_proj.index.name = "_orig_idx"
+    idx_name = gdf_proj.index.name
+
+    before_explode = len(gdf_proj)
+    exploded = gdf_proj.explode(index_parts=True)
+    before_filter = len(exploded)
+
+    thresh_m2 = min_area_km2 * 1_000_000
+    filtered = exploded[exploded.geometry.area >= thresh_m2]
+    after_filter = len(filtered)
+
+    log.info("    Island removal: %d sub-polygons → %d (dropped %d < %d km²)",
+             before_filter, after_filter, before_filter - after_filter, min_area_km2)
+
+    # Repair any invalid geometries before dissolving — clipping can
+    # create self-intersections that cause TopologyException in union_all.
+    import shapely
+    filtered = filtered.copy()
+    filtered["geometry"] = shapely.make_valid(filtered.geometry.values)
+    # Drop any that became empty after repair
+    filtered = filtered[~filtered.geometry.is_empty]
+
+    # Dissolve back to the original feature groupings
+    # Preserve non-geometry columns by taking the first value
+    non_geom_cols = [c for c in filtered.columns if c != "geometry"]
+    dissolved = filtered.dissolve(by=idx_name, aggfunc="first")
+
+    # Reproject back to original CRS
+    dissolved = dissolved.to_crs(original_crs)
+
+    if len(dissolved) < before_explode:
+        log.warning("    ⚠ %d features lost entirely (all parts below threshold)",
+                    before_explode - len(dissolved))
+
+    return dissolved.reset_index(drop=(idx_name == "_orig_idx"))
+
+
+def _remove_small_holes(gdf, min_hole_area_km2):
+    """Fill interior holes (rings) smaller than *min_hole_area_km2*.
+
+    This removes tiny lake/inlet cut-outs that appear as visual noise.
+    """
+    from shapely.geometry import Polygon, MultiPolygon
+
+    gdf_proj = gdf.to_crs(epsg=3347)
+    thresh_m2 = min_hole_area_km2 * 1_000_000
+    holes_removed = 0
+
+    def clean_polygon(poly):
+        nonlocal holes_removed
+        if poly.is_empty:
+            return poly
+        new_interiors = []
+        for hole in poly.interiors:
+            hole_poly = Polygon(hole)
+            if hole_poly.area >= thresh_m2:
+                new_interiors.append(hole)
+            else:
+                holes_removed += 1
+        return Polygon(poly.exterior, new_interiors)
+
+    def clean_geometry(geom):
+        if isinstance(geom, Polygon):
+            return clean_polygon(geom)
+        elif isinstance(geom, MultiPolygon):
+            return MultiPolygon([clean_polygon(p) for p in geom.geoms])
+        return geom
+
+    gdf_proj = gdf_proj.copy()
+    gdf_proj["geometry"] = gdf_proj["geometry"].apply(clean_geometry)
+    log.info("    Hole removal: filled %d holes < %d km²", holes_removed, min_hole_area_km2)
+
+    return gdf_proj.to_crs(gdf.crs)
+
+
 def phase2_shapefiles(paths: dict):
     log.info("=" * 60)
     log.info("PHASE 2 – Processing shapefiles")
@@ -311,7 +412,17 @@ def phase2_shapefiles(paths: dict):
     available = [c for c in keep_prov if c in prov.columns]
     prov = prov[available].copy()
 
-    # Simplify
+    # Step 1: Remove tiny islands (< MIN_ISLAND_AREA_KM2)
+    # This is the biggest win — drops ~175k specks down to ~870 real landmasses
+    log.info("  Removing small islands from provinces …")
+    prov = _remove_small_islands(prov, MIN_ISLAND_AREA_KM2, id_col="PRUID")
+
+    # Step 2: Fill tiny interior holes (lakes/inlets that are visual noise)
+    log.info("  Filling small interior holes in provinces …")
+    prov = _remove_small_holes(prov, MIN_HOLE_AREA_KM2)
+
+    # Step 3: Simplify coastlines — we can use a tighter tolerance now
+    # because the vertex budget isn't wasted on thousands of tiny islands
     log.info("  Simplifying provinces (tolerance=%.3f°) …", TOLERANCE_PROVINCE)
     prov["geometry"] = prov["geometry"].simplify(
         TOLERANCE_PROVINCE, preserve_topology=True
@@ -334,18 +445,36 @@ def phase2_shapefiles(paths: dict):
     available_fsa = [c for c in keep_fsa if c in fsa.columns]
     fsa = fsa[available_fsa].copy()
 
-    # Build the Canada land-mass mask from the province union
-    log.info("  Building Canada land-mass mask (union of provinces) …")
+    # Build the Canada land-mass mask from the CLEANED province union
+    # Because provinces already had islands removed, the mask is clean
+    # and FSAs inherit the same clean coastline automatically.
+    log.info("  Building Canada land-mass mask (union of cleaned provinces) …")
     canada_mask = prov.union_all()   # geopandas >= 0.14 / shapely >= 2.0
 
-    # Clip FSA to land mask – this removes arctic island overextensions
-    log.info("  Clipping FSA to land mask …")
+    # Clip FSA to land mask
+    log.info("  Clipping FSA to cleaned land mask …")
     fsa = fsa.clip(canada_mask)
 
-    # Drop slivers
+    # Drop empty geometries
+    fsa = fsa[~fsa.geometry.is_empty].copy()
+
+    # Repair any invalid geometries from clipping
+    import shapely
+    fsa["geometry"] = shapely.make_valid(fsa.geometry.values)
+    fsa = fsa[~fsa.geometry.is_empty].copy()
+
+    # Drop slivers using projected CRS for accurate area
+    fsa_proj_check = fsa.to_crs(epsg=3347)
     before = len(fsa)
-    fsa = fsa[fsa.geometry.area > MIN_AREA].copy()
-    log.info("  Dropped %d sliver polygons (area < %g)", before - len(fsa), MIN_AREA)
+    # MIN_AREA in sq-degrees ~ 1e-6; in projected m² ~ 10,000 m² (0.01 km²)
+    fsa = fsa[fsa_proj_check.geometry.area > 10_000].copy()
+    log.info("  Dropped %d sliver polygons", before - len(fsa))
+
+    # NOTE: We do NOT apply island removal to FSAs. The province cleanup
+    # already propagates clean coastlines to FSAs via the clip mask. Applying
+    # the 10 km² threshold to FSAs would delete ~410 entire FSAs (small
+    # coastal/island communities like Newfoundland outports, BC Gulf Islands)
+    # whose polygon parts are individually small but are real populated areas.
 
     # Simplify
     log.info("  Simplifying FSAs (tolerance=%.3f°) …", TOLERANCE_FSA)
@@ -636,21 +765,7 @@ def main():
 
     try:
         paths = phase1_download()
-
-        # Skip Phase 2 if GeoJSON outputs already exist
-        out_prov = OUTPUT_DIR / "provinces_2021.geojson"
-        out_fsa = OUTPUT_DIR / "fsa_clipped_2021.geojson"
-        if out_prov.exists() and out_fsa.exists():
-            log.info("=" * 60)
-            log.info("PHASE 2 – SKIPPED (GeoJSON files already exist)")
-            log.info("  %s (%.2f MB)", out_prov.name, out_prov.stat().st_size / 1e6)
-            log.info("  %s (%.2f MB)", out_fsa.name, out_fsa.stat().st_size / 1e6)
-            log.info("=" * 60)
-            prov_gdf = gpd.read_file(out_prov)
-            fsa_gdf = gpd.read_file(out_fsa)
-        else:
-            prov_gdf, fsa_gdf = phase2_shapefiles(paths)
-
+        prov_gdf, fsa_gdf = phase2_shapefiles(paths)
         fsa_demo, prov_demo = phase3_demographics(paths)
         phase4_validate(prov_gdf, fsa_gdf, fsa_demo, prov_demo)
     except Exception as e:
