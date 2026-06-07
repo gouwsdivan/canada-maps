@@ -72,8 +72,8 @@ SOURCES = {
 # Simplification tolerances (degrees; 1° ≈ 111 km at equator)
 # Tighter than before because we remove tiny islands first, so the vertex
 # budget goes to smoothing coastlines rather than drawing specks.
-TOLERANCE_PROVINCE = 0.01   # ~1.1 km – smooth coastlines at national scale
-TOLERANCE_FSA = 0.005       # ~550 m – keeps FSA shapes crisp
+TOLERANCE_PROVINCE = 0.005   # ~550 m – smooth coastlines at national scale
+TOLERANCE_FSA = 0.003        # ~330 m – crisp FSA shapes
 
 # Minimum island area to retain (square kilometres).
 # Islands smaller than this are removed *before* simplification so they
