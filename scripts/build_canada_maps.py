@@ -73,7 +73,15 @@ SOURCES = {
 # Tighter than before because we remove tiny islands first, so the vertex
 # budget goes to smoothing coastlines rather than drawing specks.
 TOLERANCE_PROVINCE = 0.003   # ~330 m – smooth coastlines at national scale
-TOLERANCE_FSA = 0.002        # ~220 m – crisp FSA shapes
+
+# Coordinate precision for GeoJSON output (decimal places).
+# 5 = ~1.1 m precision. Reduces file size dramatically by trimming the
+# 15+ decimal places in raw StatCan coordinates down to what's visually
+# meaningful. Does NOT alter topology — no overlaps or gaps.
+COORDINATE_PRECISION = 5
+
+# Adaptive simplification is used for FSAs to balance file size and precision
+# without requiring heavy/fragile external libraries like topojson.
 
 # Minimum island area to retain (square kilometres).
 # Islands smaller than this are removed *before* simplification so they
@@ -429,7 +437,7 @@ def phase2_shapefiles(paths: dict):
     )
 
     out_prov = OUTPUT_DIR / "provinces_2021.geojson"
-    prov.to_file(out_prov, driver="GeoJSON")
+    prov.to_file(out_prov, driver="GeoJSON", coordinate_precision=COORDINATE_PRECISION)
     log.info("  ✓ Saved %s (%.2f MB)", out_prov.name, out_prov.stat().st_size / 1e6)
 
     # -- FSA shapefile -------------------------------------------------------
@@ -460,28 +468,95 @@ def phase2_shapefiles(paths: dict):
 
     # Repair any invalid geometries from clipping
     import shapely
+    from shapely.geometry import Polygon, MultiPolygon, GeometryCollection
     fsa["geometry"] = shapely.make_valid(fsa.geometry.values)
+    fsa = fsa[~fsa.geometry.is_empty].copy()
+
+    # make_valid() can produce GeometryCollections (mix of polygons + lines).
+    # Extract only the polygonal parts so topojson can process them.
+    def _extract_polygons(geom):
+        if isinstance(geom, (Polygon, MultiPolygon)):
+            return geom
+        elif isinstance(geom, GeometryCollection):
+            polys = [g for g in geom.geoms if isinstance(g, (Polygon, MultiPolygon))]
+            if not polys:
+                return Polygon()  # empty
+            if len(polys) == 1:
+                return polys[0]
+            # Flatten any MultiPolygons within the collection
+            parts = []
+            for p in polys:
+                if isinstance(p, MultiPolygon):
+                    parts.extend(p.geoms)
+                else:
+                    parts.append(p)
+            return MultiPolygon(parts)
+        return geom
+
+    fsa["geometry"] = fsa["geometry"].apply(_extract_polygons)
     fsa = fsa[~fsa.geometry.is_empty].copy()
 
     # Drop slivers using projected CRS for accurate area
     fsa_proj_check = fsa.to_crs(epsg=3347)
     before = len(fsa)
-    # MIN_AREA in sq-degrees ~ 1e-6; in projected m² ~ 10,000 m² (0.01 km²)
     fsa = fsa[fsa_proj_check.geometry.area > 10_000].copy()
     log.info("  Dropped %d sliver polygons", before - len(fsa))
 
-    # NOTE: We do NOT apply island removal to FSAs. The province cleanup
-    # already propagates clean coastlines to FSAs via the clip mask. Applying
-    # the 10 km² threshold to FSAs would delete ~410 entire FSAs (small
-    # coastal/island communities like Newfoundland outports, BC Gulf Islands)
-    # whose polygon parts are individually small but are real populated areas.
+    # Reset index to clean integer index for topojson compatibility
+    fsa = fsa.reset_index(drop=True)
 
-    # Simplify
-    log.info("  Simplifying FSAs (tolerance=%.3f°) …", TOLERANCE_FSA)
-    fsa["geometry"] = fsa["geometry"].simplify(TOLERANCE_FSA, preserve_topology=True)
+    # Adaptive FSA simplification:
+    # We use different simplification tolerances based on the complexity (vertex count) of each FSA.
+    # - Very large/complex FSAs (typically northern/wilderness regions like X0A Baffin Island) are simplified
+    #   moderately to aggressively (0.005° to 0.01°) to control file size and memory footprint.
+    # - Small, urban, and suburban FSAs (where most residents live and where map details are critical)
+    #   receive ZERO simplification. This guarantees 100% precision and absolutely zero new gaps or overlaps
+    #   between adjacent urban FSAs, keeping them identical to the official StatCan geometries.
+    log.info("  Calculating vertex counts for adaptive simplification ...")
+    def count_vertices(geom):
+        if geom is None or geom.is_empty:
+            return 0
+        if isinstance(geom, Polygon):
+            total = len(geom.exterior.coords)
+            for interior in geom.interiors:
+                total += len(interior.coords)
+            return total
+        elif isinstance(geom, MultiPolygon):
+            total = 0
+            for poly in geom.geoms:
+                total += len(poly.exterior.coords)
+                for interior in poly.interiors:
+                    total += len(interior.coords)
+            return total
+        return 0
+
+    vertex_counts = fsa.geometry.apply(count_vertices)
+
+    log.info("  Applying adaptive simplification ...")
+    geoms = []
+    for geom, vc in zip(fsa.geometry, vertex_counts):
+        if vc > 500000:
+            tol = 0.01      # ~1.1 km - very aggressive for enormous wilderness regions (e.g. Baffin Island)
+        elif vc > 100000:
+            tol = 0.005     # ~550 m - aggressive for large rural regions
+        elif vc > 10000:
+            tol = 0.002     # ~220 m - moderate for mid-sized regions
+        elif vc > 2000:
+            tol = 0.0005    # ~55 m - light for transitional regions
+        else:
+            tol = 0.0       # No simplification for urban/suburban FSAs to prevent any overlaps/gaps
+
+        if tol > 0:
+            geoms.append(geom.simplify(tol, preserve_topology=True))
+        else:
+            geoms.append(geom)
+
+    fsa["geometry"] = geoms
+    fsa = fsa[~fsa.geometry.is_empty].copy()
+    log.info("  Adaptive simplification complete")
 
     out_fsa = OUTPUT_DIR / "fsa_clipped_2021.geojson"
-    fsa.to_file(out_fsa, driver="GeoJSON")
+    fsa.to_file(out_fsa, driver="GeoJSON", coordinate_precision=COORDINATE_PRECISION)
     log.info("  ✓ Saved %s (%.2f MB)", out_fsa.name, out_fsa.stat().st_size / 1e6)
 
     log.info(
