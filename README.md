@@ -13,6 +13,8 @@ All files are in `output/`:
 | `fsa_clipped_2021.geojson` | FSA boundaries **clipped to cleaned province land mass** (1,642 features) |
 | `demographics_fsa_2021.csv` | Wide-format FSA demographics (~96 columns, 1,646 FSAs) |
 | `demographics_province_2021.csv` | Wide-format province demographics (~97 columns, 13 rows) |
+| `demographics_fsa_pyramid_2021.csv` | Tall-format FSA age/gender demographics (59,256 rows) for population pyramids |
+| `demographics_province_pyramid_2021.csv` | Tall-format province age/gender demographics (468 rows) for population pyramids |
 
 ### Geometry Cleanup
 
@@ -49,6 +51,19 @@ switching between Province and FSA map layers in Tableau looks seamless.
 2. **Add** → Text file → select `output/demographics_fsa_2021.csv`
 3. Create a **relationship** between them on `CFSAUID = FSA_CODE`
 4. Create a map sheet: drag `Geometry` to the canvas, colour by any demographic column
+
+### Layer 3 — Population Pyramid
+
+1. **Data Source** → Drag `output/demographics_fsa_pyramid_2021.csv` (or `output/demographics_province_pyramid_2021.csv` for province level) to the Relationship canvas.
+2. Create a **relationship** to the corresponding spatial file or wide demographics file on `FSA_CODE = FSA_CODE` (or `PRUID = PRUID`).
+3. To build a population pyramid in Tableau:
+   * Drag `Age Group` to the **Rows** shelf.
+   * Sort the `Age Group` field by `Age Sort Order` (Ascending) so groups stack chronologically.
+   * Create a calculated field named `Pyramid Count` with the formula: `IF [Gender] = 'Men' THEN -[Count] ELSE [Count] END`.
+   * Drag `Pyramid Count` to the **Columns** shelf.
+   * Drag `Gender` to the **Color** card.
+   * Format the horizontal axis to display negative numbers as positive values.
+
 
 ### Dual-Layer Dashboard
 
@@ -139,9 +154,10 @@ To force a full rebuild, delete the `output/` directory.
 
 | Layer | Tolerance | Min Island | File Size |
 |---|---|---|---|
-| Province | 0.01° (~1.1 km) | 10 km² | ~2.9 MB |
-| FSA | 0.005° (~550 m) | inherited from province clip | ~12.5 MB |
+| Province | 0.003° (~330 m) | 10 km² | ~4.9 MB |
+| FSA | Adaptive (0.0° to 0.01°) | inherited from province clip | ~26.4 MB |
 
-These values are tuned for national-scale Tableau dashboards.
+These values are tuned for regional- and national-scale Tableau dashboards.
 Coastlines are smooth, tiny island specks are removed, and files are
-small enough for responsive Tableau performance.
+small enough for responsive Tableau performance, while preserving high detail
+in populated/urban areas (where no simplification is applied to avoid overlaps/gaps).

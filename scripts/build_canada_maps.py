@@ -9,6 +9,8 @@ Outputs (in ../output/):
   fsa_clipped_2021.geojson        – FSA boundaries clipped to land mass + simplified
   demographics_fsa_2021.csv       – curated wide-format FSA demographics (~110 cols)
   demographics_province_2021.csv  – curated wide-format province demographics
+  demographics_fsa_pyramid_2021.csv – tall-format FSA age/gender demographics
+  demographics_province_pyramid_2021.csv – tall-format province age/gender demographics
 
 Usage:
   pip install -r requirements.txt
@@ -731,10 +733,125 @@ def _pivot_profile(long_df: pd.DataFrame, char_map: dict, geo_key_col: str) -> p
     return pivot
 
 
-def phase3_demographics(paths: dict):
+def _build_pyramid_data(long_df, geo_key_col, fsa_pruid_map=None, is_prov=False):
+    """Extracts 5-year age groups split by Men+ and Women+ to build a clean population pyramid."""
+    char_id_col = _find_col(long_df, ["CHARACTERISTIC_ID", "CHARACTERISTICID", "CHAR_ID"])
+    char_name_col = _find_col(long_df, ["CHARACTERISTIC_NAME", "CHARACTERISTICNAME"])
+    men_col = _find_col(long_df, ["C2_COUNT_MEN+", "C2_COUNT_MEN", "C2_COUNT"])
+    women_col = _find_col(long_df, ["C3_COUNT_WOMEN+", "C3_COUNT_WOMEN", "C3_COUNT"])
+
+    if not all([char_id_col, char_name_col, men_col, women_col]):
+        raise ValueError(
+            f"Missing expected columns for pyramid. Found: {list(long_df.columns[:20])}"
+        )
+
+    # 5-year age group IDs in the 2021 Census Profile
+    age_group_map = {
+        "10": "0 to 4 years",
+        "11": "5 to 9 years",
+        "12": "10 to 14 years",
+        "14": "15 to 19 years",
+        "15": "20 to 24 years",
+        "16": "25 to 29 years",
+        "17": "30 to 34 years",
+        "18": "35 to 39 years",
+        "19": "40 to 44 years",
+        "20": "45 to 49 years",
+        "21": "50 to 54 years",
+        "22": "55 to 59 years",
+        "23": "60 to 64 years",
+        "25": "65 to 69 years",
+        "26": "70 to 74 years",
+        "27": "75 to 79 years",
+        "28": "80 to 84 years",
+        "29": "85 years and over"
+    }
+
+    age_sort_order = {
+        "0 to 4 years": 1,
+        "5 to 9 years": 2,
+        "10 to 14 years": 3,
+        "15 to 19 years": 4,
+        "20 to 24 years": 5,
+        "25 to 29 years": 6,
+        "30 to 34 years": 7,
+        "35 to 39 years": 8,
+        "40 to 44 years": 9,
+        "45 to 49 years": 10,
+        "50 to 54 years": 11,
+        "55 to 59 years": 12,
+        "60 to 64 years": 13,
+        "65 to 69 years": 14,
+        "70 to 74 years": 15,
+        "75 to 79 years": 16,
+        "80 to 84 years": 17,
+        "85 years and over": 18
+    }
+
+    # Filter to only these age group IDs
+    long_df = long_df.copy()
+    long_df["_char_id_str"] = long_df[char_id_col].astype(str).str.strip()
+    subset = long_df[long_df["_char_id_str"].isin(age_group_map.keys())].copy()
+
+    # Clean numeric values
+    subset["Men"] = pd.to_numeric(subset[men_col], errors="coerce").fillna(0)
+    subset["Women"] = pd.to_numeric(subset[women_col], errors="coerce").fillna(0)
+    subset["Age_Group"] = subset["_char_id_str"].map(age_group_map)
+    subset["Age_Sort_Order"] = subset["Age_Group"].map(age_sort_order)
+
+    # Melt (unpivot) Men and Women into a single Gender column
+    id_vars = [geo_key_col, "Age_Group", "Age_Sort_Order"]
+    melted = subset.melt(
+        id_vars=id_vars,
+        value_vars=["Men", "Women"],
+        var_name="Gender",
+        value_name="Count"
+    )
+
+    # Clean up geography columns and map PRUID
+    if is_prov:
+        melted = melted.rename(columns={geo_key_col: "PRUID"})
+        melted["PRUID"] = melted["PRUID"].astype(str).str.strip().str.zfill(2)
+    else:
+        melted = melted.rename(columns={geo_key_col: "FSA_CODE"})
+        melted["FSA_CODE"] = melted["FSA_CODE"].astype(str).str.strip().str.upper()
+        
+        # Build mapping function with fallback based on FSA first letter
+        def get_pruid(fsa_code):
+            if fsa_pruid_map and fsa_code in fsa_pruid_map:
+                val = fsa_pruid_map[fsa_code]
+                if pd.notna(val) and val != "":
+                    return str(val).strip().zfill(2)
+            
+            # Fallback based on Canada post office FSA regions
+            first = fsa_code[0] if fsa_code else ""
+            mapping = {
+                'A': '10', 'B': '12', 'C': '11', 'E': '13',
+                'G': '24', 'H': '24', 'J': '24',
+                'K': '35', 'L': '35', 'M': '35', 'N': '35', 'P': '35',
+                'R': '46', 'S': '47', 'T': '48', 'V': '59', 'Y': '60'
+            }
+            if first == 'X':
+                return '62' if fsa_code.startswith(('X0A', 'X0B', 'X0C')) else '61'
+            return mapping.get(first, '00')
+            
+        melted["PRUID"] = melted["FSA_CODE"].apply(get_pruid)
+
+    # Sort
+    sort_cols = ["PRUID", "FSA_CODE" if not is_prov else "PRUID", "Age_Sort_Order", "Gender"]
+    melted = melted.sort_values(by=sort_cols).reset_index(drop=True)
+
+    return melted
+
+
+def phase3_demographics(paths: dict, fsa_gdf):
     log.info("=" * 60)
     log.info("PHASE 3 – Processing demographics")
     log.info("=" * 60)
+
+    # Map CFSAUID to PRUID from the shapefile
+    log.info("Creating FSA to Province mapping ...")
+    fsa_pruid_map = fsa_gdf[['CFSAUID', 'PRUID']].drop_duplicates().set_index('CFSAUID')['PRUID'].to_dict()
 
     # ---- FSA demographics -----------------------------------------------
     log.info("Processing FSA census profile …")
@@ -747,10 +864,9 @@ def phase3_demographics(paths: dict):
     if geo_key is None:
         raise ValueError("Cannot find FSA code column in profile CSV")
 
+    # 1. Main wide table
     fsa_wide = _pivot_profile(fsa_long, CHARACTERISTIC_MAP, geo_key)
     fsa_wide = fsa_wide.rename(columns={geo_key: "FSA_CODE"})
-
-    # Ensure FSA_CODE is clean 3-char string
     fsa_wide["FSA_CODE"] = fsa_wide["FSA_CODE"].astype(str).str.strip().str.upper()
 
     out_fsa_csv = OUTPUT_DIR / "demographics_fsa_2021.csv"
@@ -759,6 +875,17 @@ def phase3_demographics(paths: dict):
         "  ✓ Saved %s – %d FSAs × %d columns (%.2f MB)",
         out_fsa_csv.name, len(fsa_wide), len(fsa_wide.columns),
         out_fsa_csv.stat().st_size / 1e6,
+    )
+
+    # 2. Pyramid table
+    log.info("Building FSA demographics pyramid data ...")
+    fsa_pyramid = _build_pyramid_data(fsa_long, geo_key, fsa_pruid_map=fsa_pruid_map, is_prov=False)
+    out_fsa_pyr = OUTPUT_DIR / "demographics_fsa_pyramid_2021.csv"
+    fsa_pyramid.to_csv(out_fsa_pyr, index=False)
+    log.info(
+        "  ✓ Saved %s – %d rows (%.2f MB)",
+        out_fsa_pyr.name, len(fsa_pyramid),
+        out_fsa_pyr.stat().st_size / 1e6,
     )
 
     # ---- Province demographics ------------------------------------------
@@ -771,6 +898,7 @@ def phase3_demographics(paths: dict):
     if geo_key_p is None:
         raise ValueError("Cannot find province code column in profile CSV")
 
+    # 1. Main wide table
     prov_wide = _pivot_profile(prov_long, CHARACTERISTIC_MAP, geo_key_p)
     prov_wide = prov_wide.rename(columns={geo_key_p: "PRUID"})
     prov_wide["PRUID"] = prov_wide["PRUID"].astype(str).str.strip().str.zfill(2)
@@ -781,6 +909,17 @@ def phase3_demographics(paths: dict):
         "  ✓ Saved %s – %d provinces × %d columns (%.2f MB)",
         out_prov_csv.name, len(prov_wide), len(prov_wide.columns),
         out_prov_csv.stat().st_size / 1e6,
+    )
+
+    # 2. Pyramid table
+    log.info("Building Province demographics pyramid data ...")
+    prov_pyramid = _build_pyramid_data(prov_long, geo_key_p, is_prov=True)
+    out_prov_pyr = OUTPUT_DIR / "demographics_province_pyramid_2021.csv"
+    prov_pyramid.to_csv(out_prov_pyr, index=False)
+    log.info(
+        "  ✓ Saved %s – %d rows (%.2f MB)",
+        out_prov_pyr.name, len(prov_pyramid),
+        out_prov_pyr.stat().st_size / 1e6,
     )
 
     return fsa_wide, prov_wide
@@ -841,7 +980,7 @@ def main():
     try:
         paths = phase1_download()
         prov_gdf, fsa_gdf = phase2_shapefiles(paths)
-        fsa_demo, prov_demo = phase3_demographics(paths)
+        fsa_demo, prov_demo = phase3_demographics(paths, fsa_gdf)
         phase4_validate(prov_gdf, fsa_gdf, fsa_demo, prov_demo)
     except Exception as e:
         log.error("Pipeline failed: %s", e, exc_info=True)
